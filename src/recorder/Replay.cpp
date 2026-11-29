@@ -6,6 +6,8 @@
 #include <QCoreApplication>
 #include <QDebug>
 #include <QElapsedTimer>
+#include <QFileInfo>
+#include <QDir>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QScopeGuard>
@@ -17,7 +19,6 @@
 #include <windows.h>
 #include "../ReplayAppFolders.h"
 #include <QSettings>
-#include <QDir>
 #include <conio.h>
 #include <io.h>
 #include <cstdio>
@@ -53,25 +54,27 @@ bool registerSaveHotkey(int id, const ReplayHotkey &hotkey)
 }
 #endif
 
-int recordReplay(QStringList args, const QString &firstPath, bool desktop, int historySeconds, qint64 bufferBytes, bool managed, const QString &saveHotkey)
+int recordReplay(QStringList args, const QString &firstPath, bool desktop, int historySeconds, qint64 bufferBytes, bool managed, const QString &saveHotkey,
+                 bool benchmark)
 {
+    const bool controlled = managed || benchmark;
     QString activeHotkey = saveHotkey;
 #ifdef Q_OS_WIN
     auto hotkey = parseReplayHotkey(saveHotkey);
     if (!hotkey) return 2;
     int activeHotkeyId = saveHotkeyId;
-    if (!registerSaveHotkey(activeHotkeyId, *hotkey)) {
+    if (!benchmark && !registerSaveHotkey(activeHotkeyId, *hotkey)) {
         const DWORD error = GetLastError();
         QTextStream(stderr) << "Could not register save hotkey " << saveHotkey
                             << ". Choose another shortcut. Windows error " << error << Qt::endl;
         return 1;
     }
-    const auto releaseSave = qScopeGuard([&] { UnregisterHotKey(nullptr, activeHotkeyId); });
-    if (!RegisterHotKey(nullptr, stopHotkeyId, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, VK_END)) {
+    const auto releaseSave = qScopeGuard([&] { if (!benchmark) UnregisterHotKey(nullptr, activeHotkeyId); });
+    if (!benchmark && !RegisterHotKey(nullptr, stopHotkeyId, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, VK_END)) {
         QTextStream(stderr) << "Could not register stop hotkey Ctrl+Shift+End." << Qt::endl;
         return 1;
     }
-    const auto releaseStop = qScopeGuard([] { UnregisterHotKey(nullptr, stopHotkeyId); });
+    const auto releaseStop = qScopeGuard([&] { if (!benchmark) UnregisterHotKey(nullptr, stopHotkeyId); });
     auto changeHotkey = [&](const QString &requested) {
         const auto replacement = parseReplayHotkey(requested);
         QString detail;
@@ -94,7 +97,9 @@ int recordReplay(QStringList args, const QString &firstPath, bool desktop, int h
         QTextStream(stdout) << QJsonDocument(event).toJson(QJsonDocument::Compact) << Qt::endl;
     };
 #endif
-    Replay replay(firstPath, bufferBytes, historySeconds);
+    const auto queue = benchmark ? ClipQueue(QFileInfo(firstPath).dir().filePath("clip-queue"))
+                                 : ClipQueue();
+    Replay replay(firstPath, bufferBytes, historySeconds, queue);
     QProcess capture;
     bool valid = true;
     QObject::connect(&capture, &QProcess::readyReadStandardOutput, [&]{
@@ -109,21 +114,23 @@ int recordReplay(QStringList args, const QString &firstPath, bool desktop, int h
     if (!startCapture(capture, args, desktop ? &helper : nullptr)) return 1;
     QTimer controls;
     bool readyReported = false;
-    qInfo().noquote() << QString("Replay active: %1 saves, Ctrl+Shift+End stops.").arg(saveHotkey);
-    if (!managed) qInfo("You can also press Q in this console.");
+    if (!benchmark) {
+        qInfo().noquote() << QString("Replay active: %1 saves, Ctrl+Shift+End stops.").arg(saveHotkey);
+        if (!managed) qInfo("You can also press Q in this console.");
+    }
     bool stopping = false;
     bool stoppedCapture = false;
     QElapsedTimer stopWait;
 #ifdef Q_OS_WIN
     // Read only from an interactive terminal, including one shared with the benchmark runner.
-    const bool consoleInput = !managed && _isatty(_fileno(stdin)) != 0;
-    const HANDLE controllerInput = managed ? GetStdHandle(STD_INPUT_HANDLE) : nullptr;
+    const bool consoleInput = !controlled && _isatty(_fileno(stdin)) != 0;
+    const HANDLE controllerInput = controlled ? GetStdHandle(STD_INPUT_HANDLE) : nullptr;
     QByteArray commands;
 #endif
     QObject::connect(&controls, &QTimer::timeout, [&]{
 #ifdef Q_OS_WIN
-        // The tray owns the write end. EOF also stops capture if the tray exits.
-        if (!stopping && managed) {
+        // EOF also stops capture when the tray or benchmark controller exits.
+        if (!stopping && controlled) {
             DWORD available = 0;
             if (!PeekNamedPipe(controllerInput, nullptr, 0, nullptr, &available, nullptr)) {
                 stopping = true;
@@ -134,8 +141,11 @@ int recordReplay(QStringList args, const QString &firstPath, bool desktop, int h
                     commands.append(bytes, read);
                     qsizetype delimiter;
                     while ((delimiter = commands.indexOf('\n')) >= 0) {
-                        if (commands.startsWith("hotkey "))
-                            changeHotkey(QString::fromUtf8(commands.constData() + 7, delimiter - 7));
+                        const auto command = commands.first(delimiter);
+                        if (benchmark && command == "save" && replay.hasHistory())
+                            replay.request();
+                        else if (managed && !benchmark && command.startsWith("hotkey "))
+                            changeHotkey(QString::fromUtf8(command.mid(7)));
                         commands.remove(0, delimiter + 1);
                     }
                     if (commands.size() > 128) commands.clear();
@@ -153,7 +163,7 @@ int recordReplay(QStringList args, const QString &firstPath, bool desktop, int h
             }
         }
 #endif
-        if (managed && !stopping && valid && !readyReported && replay.hasHistory() &&
+        if (controlled && !stopping && valid && !readyReported && replay.hasHistory() &&
             capture.state() == QProcess::Running) {
             readyReported = true;
             const QJsonObject event{{"event", "replay_ready"}, {"save_hotkey", activeHotkey}};
@@ -177,7 +187,7 @@ int recordReplay(QStringList args, const QString &firstPath, bool desktop, int h
             if (replay.waitingForFragment()) {
                 const QString detail = "Replay stopped before the requested clip could be saved.";
                 QTextStream(stderr) << detail << Qt::endl;
-                if (managed) {
+                if (controlled) {
                     const QJsonObject event{{"event", "clip_failed"}, {"detail", detail}};
                     QTextStream(stdout) << QJsonDocument(event).toJson(QJsonDocument::Compact) << Qt::endl;
                 }
@@ -219,11 +229,11 @@ int recordReplay(QStringList args, const QString &firstPath, bool desktop, int h
             return true;
         }
     } keys(replay, stopping, activeHotkeyId, managed);
-    QCoreApplication::instance()->installNativeEventFilter(&keys);
+    if (!benchmark) QCoreApplication::instance()->installNativeEventFilter(&keys);
 #endif
     const int result = QCoreApplication::exec();
 #ifdef Q_OS_WIN
-    QCoreApplication::instance()->removeNativeEventFilter(&keys);
+    if (!benchmark) QCoreApplication::instance()->removeNativeEventFilter(&keys);
 #endif
     if (desktop && helper.state() != QProcess::NotRunning && !helper.waitForFinished(1000)) {
         helper.kill();

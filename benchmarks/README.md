@@ -96,3 +96,36 @@ py -3 benchmarks\measure_loopback.py > "%TEMP%\klippit-loopback-polling.json"
 ```
 
 The five-minute measurement attaches to the existing helper by process name and command-line role. It reads cumulative CPU and context-switch counters twice. A value of 1 under cpu_percent_of_one_core means 1% of one logical CPU. Context switches include pipe and scheduler activity and cannot isolate Sleep calls. Record the playback device, power mode and whether a remote session was active alongside the report. Keep these conditions the same for comparisons. This measures the helper process only. Audio continuity and sync require a separate capture test.
+
+## Measure game frame times around a replay save
+
+On Windows, run the replay benchmark above and start a PresentMon console capture in a second terminal. Use the actual game executable name and save several clips during a repeatable scene. Leave a few seconds on both sides of each save and let the final save finish before leaving the game.
+
+~~~powershell
+.\PresentMon.exe --process_name Overwatch.exe --v2_metrics --qpc_time --timed 60 --terminate_after_timed --output_file "$env:TEMP\game-frames.csv"
+py -3 benchmarks/analyze_save_frames.py "$env:TEMP\game-frames.csv" "$env:TEMP\klippit-replay-run-01\recorder.log"
+~~~
+
+PresentMon and the recorder use the same Windows performance counter on the same machine. Use a recorder built with the save timestamps and capture both files in the same session. If the game writes multiple swap chains, select its main one with --pid and --swap-chain. Keep frame generation off for this test. See [PresentMon console options](https://github.com/GameTechDev/PresentMon/blob/main/README-ConsoleApplication.md).
+
+The analyzer reports the median, p99, maximum and count of intervals between successive game CPU frame starts, in milliseconds. It shows the lead-up to the save, the wait for a complete replay fragment, the time from snapshot creation until the clip file is published, and the period after publication. The last period can include clip queue and notification work. Each interval belongs to the window where it ends. Increase --window for longer before and after samples and space saves far enough apart to avoid overlapping windows. The report flags windows that intersect another successful save and counts saves outside the trace. Keep any failed saves in the raw logs and exclude their affected windows from comparisons. Compare repeated runs with matching workloads and settings.
+
+## Automated GPU scene benchmark
+
+This benchmark opens an animated Direct3D 11 scene on the primary Windows monitor. It runs that scene with recording off, with a baseline recorder, and with a candidate recorder. The sequence rotates across repetitions. Each capture trial warms up a replay history, records game-style frame starts with PresentMon, requests three saves over the recorder's control pipe, and waits for the recorder to stop. Nothing needs to be typed while it runs. Keep the desktop unlocked and leave the scene unobstructed. Close other active screen recorders before the run.
+
+Build the scene and recorder from a Windows developer terminal with the project's Qt kit on PATH.
+
+~~~powershell
+cmake --build build-x64 --config Release --target klippit-benchmark-scene klippit-record
+~~~
+
+Use a new output directory, the PresentMon console executable, two recorder builds, and the hardware encoder used on this PC. Both recorder builds need the benchmark control option and the save timestamps. For an older performance baseline, build that revision with the same benchmark instrumentation applied. With a multi-config CMake generator, add the configuration subdirectory to the executable paths.
+
+~~~powershell
+py -3 benchmarks/run_gpu_benchmark.py "$env:TEMP\klippit-gpu-01" --scene ".\build-x64\klippit-benchmark-scene.exe" --presentmon "C:\tools\PresentMon.exe" --baseline "C:\builds\baseline\klippit-record.exe" --candidate ".\build-x64\klippit-record.exe" --encoder h264_nvenc
+~~~
+
+Both the capped and uncapped modes run by default. Start with --mode capped --repeats 1 for a short smoke test. Use --desktop-audio when comparing audio-enabled builds. The scene is silent, so that option measures the desktop audio path during silence. Use --display if the primary display maps to a different DXGI output. Check the first saved clip shows the benchmark scene. The scene's movement follows elapsed time and its shader uses a fixed number of steps per pixel. Increase --steps if the uncapped scene has spare GPU headroom. Windows composition and driver settings can still limit presentation rate. See [DXGI presentation behavior](https://learn.microsoft.com/en-us/windows/win32/direct3ddxgi/variable-refresh-rate-displays).
+
+Keep summary.json and the individual trial directories. Each contains the raw PresentMon CSV, process logs, and, for capture trials, the replay clips and an event-aligned frame-time report. Use the same display resolution, power mode, encoder and capture options across comparisons. This scene exercises real GPU rendering and recording. Its frame times describe this workload and machine. A separate game run can check how results carry over to gameplay.

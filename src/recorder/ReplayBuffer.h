@@ -37,6 +37,10 @@ private:
         qint64 bytes = 0;
         qint64 firstFragment = 0;
         qint64 lastFragment = 0;
+#ifdef Q_OS_WIN
+        qint64 requestQpc = 0;
+        qint64 snapshotQpc = 0;
+#endif
     };
     void queueSave();
     void writeNext();
@@ -61,4 +65,7 @@ private:
     quint64 filenames = 0;
     qint64 used = 0;
     QElapsedTimer requestTimer;
+#ifdef Q_OS_WIN
+    qint64 requestQpc = 0;
+#endif
 };

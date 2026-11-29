@@ -13,8 +13,21 @@
 #include <algorithm>
 #include <utility>
 
+#ifdef Q_OS_WIN
+#include <qt_windows.h>
+#endif
+
 namespace {
 constexpr qint64 writerQueueLimit = 512 * 1024;
+
+#ifdef Q_OS_WIN
+qint64 performanceCounter()
+{
+    LARGE_INTEGER counter;
+    QueryPerformanceCounter(&counter);
+    return counter.QuadPart;
+}
+#endif
 
 // Video is mapped first. Use the first traf (video clock) for each keyframe-aligned fragment.
 std::optional<qint64> decodeTime(QByteArrayView boxes)
@@ -125,12 +138,19 @@ void Replay::request(const QString &folder, const QString &app)
     requestedFolder = folder;
     requestedApp = app;
     requestTimer.start();
+#ifdef Q_OS_WIN
+    requestQpc = performanceCounter();
+#endif
 }
 
 void Replay::queueSave()
 {
     Save snapshot;
     snapshot.readyTimer.start();
+#ifdef Q_OS_WIN
+    snapshot.requestQpc = requestQpc;
+    snapshot.snapshotQpc = performanceCounter();
+#endif
     snapshot.folder = requestedFolder;
     snapshot.app = requestedApp;
     snapshot.timer = requestTimer;
@@ -169,6 +189,9 @@ void Replay::finishSave(bool success, const QString &path)
 {
     const auto &snapshot = saves.front();
     if (success) {
+#ifdef Q_OS_WIN
+        const auto publishedQpc = performanceCounter();
+#endif
         publishedBoundary = snapshot.lastFragment;
         // Only published fragments are ineligible for a retry.
         while (!ring.empty() && ring.front().start <= *publishedBoundary) {
@@ -180,11 +203,19 @@ void Replay::finishSave(bool success, const QString &path)
         const bool queued = queue.add(path);
         if (!queued) qWarning() << "Clip saved, but could not add it to Clips to Trim:" << path;
         qInfo() << "Saved" << path << "in" << elapsed << "ms";
-        const QJsonObject message{{"event", "clip_saved"}, {"path", path}, {"app", snapshot.app}, {"elapsed_ms", elapsed},
+        QJsonObject message{{"event", "clip_saved"}, {"path", path}, {"app", snapshot.app}, {"elapsed_ms", elapsed},
                                   {"snapshot_to_publish_ms", readyToPublished}, {"fragment_bytes", snapshot.bytes},
                                   {"peak_writer_queue_bytes", snapshot.peakWriterBytes}, {"enqueue_ns", snapshot.enqueueNs},
                                   {"queued", queued}, {"first_fragment_ms", snapshot.firstFragment / 90},
                                   {"last_fragment_ms", snapshot.lastFragment / 90}};
+#ifdef Q_OS_WIN
+        LARGE_INTEGER frequency;
+        QueryPerformanceFrequency(&frequency);
+        message.insert("request_qpc", snapshot.requestQpc);
+        message.insert("snapshot_qpc", snapshot.snapshotQpc);
+        message.insert("published_qpc", publishedQpc);
+        message.insert("qpc_frequency", qint64(frequency.QuadPart));
+#endif
         QTextStream(stdout) << QJsonDocument(message).toJson(QJsonDocument::Compact) << Qt::endl;
     } else {
         qWarning() << "Save failed" << path;

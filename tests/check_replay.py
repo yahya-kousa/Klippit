@@ -33,6 +33,9 @@ with tempfile.TemporaryDirectory() as tmp:
         events = events[-2:]
         assert all(event["queued"] for event in events), events
         for event in events:
+            if sys.platform == "win32":
+                assert 0 < event["request_qpc"] <= event["snapshot_qpc"] <= event["published_qpc"]
+                assert event["qpc_frequency"] > 0
             assert event["fragment_bytes"] > 0 and 0 < event["peak_writer_queue_bytes"] <= 512 * 1024
             assert event["enqueue_ns"] >= 0 and event["snapshot_to_publish_ms"] >= 0
         assert events[0]["last_fragment_ms"] < events[1]["first_fragment_ms"]

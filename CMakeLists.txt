@@ -53,6 +53,10 @@ if(BUILD_TESTING)
 endif()
 
 if(WIN32)
+    add_executable(klippit-benchmark-scene EXCLUDE_FROM_ALL benchmarks/gpu_scene.cpp)
+    set_target_properties(klippit-benchmark-scene PROPERTIES AUTOMOC OFF AUTOUIC OFF)
+    target_link_libraries(klippit-benchmark-scene PRIVATE d3d11 dxgi d3dcompiler user32)
+
     find_package(Qt6 REQUIRED COMPONENTS Network)
     target_sources(klippit PRIVATE src/ReplayTray.cpp src/ReplayTray.h src/ReplaySettings.cpp src/ReplaySettings.h)
     target_link_libraries(klippit PRIVATE Qt6::Network user32 wtsapi32 shell32)
