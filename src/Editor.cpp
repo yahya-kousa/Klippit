@@ -761,6 +761,8 @@ void Editor::closeEvent(QCloseEvent *event)
         status->setText("Export in progress. Close the window after it finishes.");
         event->ignore();
     } else {
+        previewing = false;
+        player.pause();
         clearFrameStep();
         QWidget::closeEvent(event);
     }

@@ -8,7 +8,7 @@
 #include <QtEndian>
 
 // Feed the same FFmpeg byte stream that the capture process writes, including
-// split box headers. Request two overlapping saves while ingestion continues.
+// split box headers. Exercise saves both while ingesting and between fragments.
 int main(int argc, char **argv)
 {
     QCoreApplication app(argc, argv);
@@ -50,21 +50,30 @@ int main(int argc, char **argv)
         if (header.size() != 8) return 1;
         const auto size = qFromBigEndian<quint32>(header.constData());
         if (size < 8 || !replay.ingest(header.left(3)) || !replay.ingest(header.mid(3))) return 1;
-        if (header.mid(4) == "mdat" && (++fragments == first || fragments == second)) {
-            if (fragments == second) {
-                if (!replay.saving()) return 1;
-                if (!overlapWrites) {
-                    waitForSaves();
+        const bool completesFragment = header.mid(4) == "mdat";
+        if (completesFragment) {
+            ++fragments;
+            if (!overlapWrites && fragments == first - 1) {
+                // Using an existing file as the destination folder forces a save failure.
+                replay.request(input.fileName());
+            } else if (fragments == first || fragments == second) {
+                if (fragments == second && replay.saving() != overlapWrites) return 1;
+                if (app.arguments()[4] == "60") {
+                    const auto appName = fragments == first ? longshot : QStringLiteral("Brave");
+                    replay.request(replayAppFolder(appName, grouped, customNames), appName);
+                } else {
+                    replay.request();
                 }
-            }
-            if (app.arguments()[4] == "60") {
-                const auto appName = fragments == first ? longshot : QStringLiteral("Brave");
-                replay.request(replayAppFolder(appName, grouped, customNames), appName);
-            } else {
-                replay.request();
             }
         }
         if (!replay.ingest(input.read(size - 8))) return 1;
+        if (!overlapWrites && completesFragment && fragments == first - 1) {
+            if (replay.saving() || !replay.hasHistory()) return 1;
+        }
+        if (!overlapWrites && completesFragment && fragments == first) {
+            waitForSaves();
+            if (replay.hasHistory()) return 1;
+        }
     }
     waitForSaves();
     if (fragments < second) return 1;

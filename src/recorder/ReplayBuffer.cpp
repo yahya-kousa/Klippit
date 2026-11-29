@@ -147,6 +147,11 @@ void Replay::finishSave(bool success, const QString &path)
     const auto &snapshot = saves.front();
     if (success) {
         publishedBoundary = snapshot.lastFragment;
+        // Only published fragments are ineligible for a retry.
+        while (!ring.empty() && ring.front().start <= *publishedBoundary) {
+            used -= ring.front().data.size();
+            ring.pop_front();
+        }
         const auto elapsed = snapshot.timer.elapsed();
         const auto readyToPublished = snapshot.readyTimer.elapsed();
         const bool queued = queue.add(path);
