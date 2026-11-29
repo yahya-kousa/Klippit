@@ -10,6 +10,7 @@
 #include <mmdeviceapi.h>
 #include <audioclient.h>
 #include <wrl/client.h>
+#include <algorithm>
 #include <memory>
 
 using Microsoft::WRL::ComPtr;
@@ -75,7 +76,7 @@ void streamDefaultOutput()
     UINT32 capacity;
     check(clock->GetBufferSize(&capacity));
     // Refill halfway through the actual render buffer, with a 50 ms ceiling.
-    const auto refillMs = qBound<qint64>(1, qint64(capacity) * 500 / raw->nSamplesPerSec, 50);
+    const auto refillMs = std::clamp<qint64>(qint64(capacity) * 500 / raw->nSamplesPerSec, 1, 50);
     auto fillSilence = [&]{
         UINT32 padding;
         check(clock->GetCurrentPadding(&padding));
