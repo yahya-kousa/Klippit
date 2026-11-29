@@ -78,6 +78,7 @@ def run_trial(args, directory, cap, executable):
     trace = directory / "frames.csv"
     scene_log = directory / "scene.log"
     recorder_log = directory / "recorder.log"
+    presentmon_log = directory / "presentmon.log"
     scene_command = [args.scene, cap, args.steps]
     recorder_command = None
     if executable:
@@ -100,7 +101,7 @@ def run_trial(args, directory, cap, executable):
                               "--timed", args.seconds, "--terminate_after_timed", "--no_console_stats",
                               "--session_name", f"Klippit-{uuid.uuid4().hex}", "--output_file", trace]
         started = time.monotonic()
-        presentmon = processes.enter_context(launch(presentmon_command, directory / "presentmon.log"))
+        presentmon = processes.enter_context(launch(presentmon_command, presentmon_log))
         for offset in save_offsets:
             wait_until(started + offset, scene, recorder)
             check_running(presentmon, "PresentMon")
@@ -108,7 +109,10 @@ def run_trial(args, directory, cap, executable):
                 recorder.stdin.write(b"save\n")
                 recorder.stdin.flush()
         if presentmon.wait(timeout=args.seconds + 15):
-            raise ValueError(f"PresentMon failed. See {directory / 'presentmon.log'}.")
+            raise ValueError(f"PresentMon failed. See {presentmon_log}.")
+        if "overflowed present events" in presentmon_log.read_text(encoding="utf-8", errors="replace").lower():
+            raise ValueError(f"PresentMon lost events. See {presentmon_log}. "
+                             "Retry with --mode capped --cap 240.")
         check_running(scene, "GPU scene")
         if recorder:
             check_running(recorder, "Recorder")
