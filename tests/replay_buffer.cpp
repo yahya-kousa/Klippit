@@ -1,5 +1,6 @@
 #include "ReplayBuffer.h"
 #include "ReplayAppFolders.h"
+#include <QBuffer>
 #include <QCoreApplication>
 #include <QFile>
 #include <QEventLoop>
@@ -34,6 +35,11 @@ int main(int argc, char **argv)
     const int first = app.arguments()[5].toInt();
     const int second = app.arguments()[6].toInt();
     const bool overlapWrites = app.arguments()[7] == "overlap";
+    if (overlapWrites && app.arguments()[4] == "60") {
+        // A single notification can expose several complete boxes at once.
+        Replay batched(app.arguments()[2]);
+        if (!batched.ingest(input) || !input.atEnd() || !batched.hasHistory() || !input.seek(0)) return 1;
+    }
     auto waitForSaves = [&] {
         if (!replay.saving()) return;
         QEventLoop loop;
@@ -44,12 +50,17 @@ int main(int argc, char **argv)
         monitor.start(1);
         loop.exec();
     };
+    auto ingest = [&](const QByteArray &bytes) {
+        QBuffer piece;
+        piece.setData(bytes);
+        return piece.open(QIODevice::ReadOnly) && replay.ingest(piece) && piece.atEnd();
+    };
     int fragments = 0;
     while (!input.atEnd()) {
         const auto header = input.read(8);
         if (header.size() != 8) return 1;
         const auto size = qFromBigEndian<quint32>(header.constData());
-        if (size < 8 || !replay.ingest(header.left(3)) || !replay.ingest(header.mid(3))) return 1;
+        if (size < 8 || !ingest(header.left(3)) || !ingest(header.mid(3))) return 1;
         const bool completesFragment = header.mid(4) == "mdat";
         if (completesFragment) {
             ++fragments;
@@ -66,7 +77,12 @@ int main(int argc, char **argv)
                 }
             }
         }
-        if (!replay.ingest(input.read(size - 8))) return 1;
+        qint64 remaining = size - 8;
+        while (remaining > 0) {
+            const auto piece = input.read(qMin<qint64>(remaining, 4093));
+            if (piece.isEmpty() || !ingest(piece)) return 1;
+            remaining -= piece.size();
+        }
         if (!overlapWrites && completesFragment && fragments == first - 1) {
             if (replay.saving() || !replay.hasHistory()) return 1;
         }

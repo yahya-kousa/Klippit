@@ -98,8 +98,7 @@ int recordReplay(QStringList args, const QString &firstPath, bool desktop, int h
     QProcess capture;
     bool valid = true;
     QObject::connect(&capture, &QProcess::readyReadStandardOutput, [&]{
-        while (capture.bytesAvailable() && valid)
-            valid = replay.ingest(capture.read(256 * 1024));
+        if (valid) valid = replay.ingest(capture);
         if (!valid) { qWarning("Invalid replay fragment"); capture.kill(); }
     });
     // A failed video input must stop the pipeline even when audio is still live.

@@ -13,7 +13,7 @@ class Replay {
 public:
     explicit Replay(QString path, qint64 maxHistoryBytes = 96 * 1024 * 1024,
                     int historySeconds = 15, ClipQueue clipQueue = ClipQueue());
-    bool ingest(const QByteArray &chunk);
+    bool ingest(QIODevice &input);
     void request(const QString &folder = {}, const QString &app = {});
     bool waitingForFragment() const { return requestTimer.isValid(); }
     bool hasHistory() const { return !ring.empty(); }
@@ -47,7 +47,10 @@ private:
     QProcess writer;
     ClipQueue queue;
     QString firstPath, requestedFolder, requestedApp;
-    QByteArray header, pending, metadata;
+    static constexpr qint64 headerSize = 8;
+    char boxHeader[headerSize];
+    qint64 boxBytes = 0;
+    QByteArray header, fragment;
     std::optional<qint64> start;
     std::deque<Fragment> ring;
     const qint64 byteLimit;

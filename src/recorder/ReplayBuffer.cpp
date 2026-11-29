@@ -10,6 +10,7 @@
 #include <QUuid>
 #include <QTemporaryDir>
 #include <QtEndian>
+#include <algorithm>
 #include <utility>
 
 namespace {
@@ -49,32 +50,54 @@ Replay::Replay(QString path, qint64 maxHistoryBytes, int historySeconds, ClipQue
     });
 }
 
-bool Replay::ingest(const QByteArray &chunk)
+bool Replay::ingest(QIODevice &input)
 {
-    pending += chunk;
-    while (pending.size() >= 8) {
-        const auto size = qFromBigEndian<quint32>(pending.constData());
-        if (size < 8 || size > 96 * 1024 * 1024) return false;
-        if (size > pending.size()) break;
-        QByteArray box = pending.left(size);
-        pending.remove(0, size);
-        const auto type = box.mid(4, 4);
-        if (type == "ftyp" || type == "moov") {
-            header += box;
-        } else if (type == "moof") {
-            start = decodeTime(QByteArrayView(box).sliced(8));
-            if (!start || !metadata.isEmpty()) return false;
-            metadata = std::move(box);
-        } else if (type == "mdat") {
-            if (!start || metadata.isEmpty()) return false;
-            metadata += box;
-            if (metadata.size() > byteLimit) {
+    while (input.bytesAvailable() > 0) {
+        const bool readingHeader = boxBytes < headerSize;
+        if (readingHeader) {
+            const auto read = input.read(boxHeader + boxBytes, headerSize - boxBytes);
+            if (read <= 0) return read == 0;
+            boxBytes += read;
+            if (boxBytes < headerSize) continue;
+        }
+
+        const auto size = qFromBigEndian<quint32>(boxHeader);
+        if (size < headerSize || size > 96 * 1024 * 1024) return false;
+        const QByteArrayView type(boxHeader + 4, 4);
+        QByteArray *output = nullptr;
+        if (type == "ftyp" || type == "moov") output = &header;
+        if (type == "moof" || type == "mdat") output = &fragment;
+
+        if (readingHeader && output) {
+            if ((type == "moof" && start) || (type == "mdat" && !start)) return false;
+            if (output == &fragment && fragment.size() + size > byteLimit) {
                 qWarning("One encoded fragment exceeded the replay memory limit.");
                 return false;
             }
-            used += metadata.size();
-            ring.push_back({*start, std::move(metadata)});
-            metadata.clear();
+            output->reserve(output->size() + size);
+            output->append(boxHeader, headerSize);
+            output->resize(output->size() + size - headerSize);
+        }
+
+        const qint64 remaining = size - boxBytes;
+        if (remaining > 0) {
+            const auto count = std::min(remaining, input.bytesAvailable());
+            if (!count) break;
+            const auto read = output
+                ? input.read(output->data() + output->size() - remaining, count)
+                : input.skip(count);
+            if (read <= 0) return read == 0;
+            boxBytes += read;
+            if (boxBytes < size) continue;
+        }
+
+        boxBytes = 0;
+        if (type == "moof") {
+            start = decodeTime(QByteArrayView(fragment).sliced(headerSize));
+            if (!start) return false;
+        } else if (type == "mdat") {
+            used += fragment.size();
+            ring.push_back({*start, std::exchange(fragment, {})});
             start.reset();
             while (used > byteLimit || (ring.size() > 1 &&
                    ring.back().start - ring[1].start >= historyTicks)) {
