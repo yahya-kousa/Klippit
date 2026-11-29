@@ -483,6 +483,10 @@ void Editor::finishHold()
 bool Editor::event(QEvent *event)
 {
     if (event->type() == QEvent::WindowDeactivate && heldDirection) finishHold();
+    if (event->type() == QEvent::WindowStateChange &&
+        static_cast<QWindowStateChangeEvent *>(event)->oldState().testFlag(Qt::WindowMinimized) &&
+        !isMinimized())
+        refreshHome();
     return QWidget::event(event);
 }
 
@@ -582,6 +586,8 @@ QSize Editor::stepPreviewSize() const
 
 bool Editor::eventFilter(QObject *watched, QEvent *event)
 {
+    if (watched == homePage && event->type() == QEvent::Show)
+        refreshHome();
     if (watched == previewStack && (event->type() == QEvent::Resize ||
         event->type() == QEvent::ScreenChangeInternal))
         previewResizeTimer.start();
@@ -761,6 +767,8 @@ void Editor::closeEvent(QCloseEvent *event)
         status->setText("Export in progress. Close the window after it finishes.");
         event->ignore();
     } else {
+        previewing = false;
+        player.pause();
         clearFrameStep();
         QWidget::closeEvent(event);
     }
@@ -938,6 +946,7 @@ void Editor::setupHome()
     recent = new QListWidget;
     recent->setObjectName("recentClips");
     recent->setAccessibleName(tr("Recent queued clips"));
+    recent->hide();
     layout->addWidget(recent);
     layout->addStretch();
     connect(recent, &QListWidget::itemActivated, this, [this](QListWidgetItem *item) {
@@ -951,7 +960,7 @@ void Editor::setupHome()
     const ClipQueue queue;
     if (queue.ensureDirectory()) watcher->addPath(queue.directory());
     connect(watcher, &QFileSystemWatcher::directoryChanged, this, &Editor::refreshHome);
-    refreshHome();
+    homePage->installEventFilter(this);
 }
 
 void Editor::sizeRecentRows()
@@ -965,6 +974,7 @@ void Editor::sizeRecentRows()
 
 void Editor::refreshHome()
 {
+    if (!homeQueue || !homePage->isVisible() || isMinimized()) return;
     const auto pending = ClipQueue().entries(false);
     const bool hasNewClips = std::any_of(pending.begin(), pending.end(),
                                          [](const ClipQueue::Entry &entry) { return entry.unseen; });
@@ -1195,7 +1205,6 @@ Editor::Editor()
     connect(closeClipButton, &QPushButton::clicked, this, [this] {
         if (exporter.isBusy() || source.isEmpty()) return;
         openFile({});
-        refreshHome();
         pages->setCurrentWidget(homePage);
     });
     navigation->addStretch();
@@ -1223,7 +1232,6 @@ Editor::Editor()
         previewing = false;
         player.pause();
         clearFrameStep();
-        refreshHome();
         pages->setCurrentWidget(homePage);
     });
 

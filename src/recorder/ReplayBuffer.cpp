@@ -10,10 +10,24 @@
 #include <QUuid>
 #include <QTemporaryDir>
 #include <QtEndian>
+#include <algorithm>
 #include <utility>
+
+#ifdef Q_OS_WIN
+#include <qt_windows.h>
+#endif
 
 namespace {
 constexpr qint64 writerQueueLimit = 512 * 1024;
+
+#ifdef Q_OS_WIN
+qint64 performanceCounter()
+{
+    LARGE_INTEGER counter;
+    QueryPerformanceCounter(&counter);
+    return counter.QuadPart;
+}
+#endif
 
 // Video is mapped first. Use the first traf (video clock) for each keyframe-aligned fragment.
 std::optional<qint64> decodeTime(QByteArrayView boxes)
@@ -49,32 +63,54 @@ Replay::Replay(QString path, qint64 maxHistoryBytes, int historySeconds, ClipQue
     });
 }
 
-bool Replay::ingest(const QByteArray &chunk)
+bool Replay::ingest(QIODevice &input)
 {
-    pending += chunk;
-    while (pending.size() >= 8) {
-        const auto size = qFromBigEndian<quint32>(pending.constData());
-        if (size < 8 || size > 96 * 1024 * 1024) return false;
-        if (size > pending.size()) break;
-        QByteArray box = pending.left(size);
-        pending.remove(0, size);
-        const auto type = box.mid(4, 4);
-        if (type == "ftyp" || type == "moov") {
-            header += box;
-        } else if (type == "moof") {
-            start = decodeTime(QByteArrayView(box).sliced(8));
-            if (!start || !metadata.isEmpty()) return false;
-            metadata = std::move(box);
-        } else if (type == "mdat") {
-            if (!start || metadata.isEmpty()) return false;
-            metadata += box;
-            if (metadata.size() > byteLimit) {
+    while (input.bytesAvailable() > 0) {
+        const bool readingHeader = boxBytes < headerSize;
+        if (readingHeader) {
+            const auto read = input.read(boxHeader + boxBytes, headerSize - boxBytes);
+            if (read <= 0) return read == 0;
+            boxBytes += read;
+            if (boxBytes < headerSize) continue;
+        }
+
+        const auto size = qFromBigEndian<quint32>(boxHeader);
+        if (size < headerSize || size > 96 * 1024 * 1024) return false;
+        const QByteArrayView type(boxHeader + 4, 4);
+        QByteArray *output = nullptr;
+        if (type == "ftyp" || type == "moov") output = &header;
+        if (type == "moof" || type == "mdat") output = &fragment;
+
+        if (readingHeader && output) {
+            if ((type == "moof" && start) || (type == "mdat" && !start)) return false;
+            if (output == &fragment && fragment.size() + size > byteLimit) {
                 qWarning("One encoded fragment exceeded the replay memory limit.");
                 return false;
             }
-            used += metadata.size();
-            ring.push_back({*start, std::move(metadata)});
-            metadata.clear();
+            output->reserve(output->size() + size);
+            output->append(boxHeader, headerSize);
+            output->resize(output->size() + size - headerSize);
+        }
+
+        const qint64 remaining = size - boxBytes;
+        if (remaining > 0) {
+            const auto count = std::min(remaining, input.bytesAvailable());
+            if (!count) break;
+            const auto read = output
+                ? input.read(output->data() + output->size() - remaining, count)
+                : input.skip(count);
+            if (read <= 0) return read == 0;
+            boxBytes += read;
+            if (boxBytes < size) continue;
+        }
+
+        boxBytes = 0;
+        if (type == "moof") {
+            start = decodeTime(QByteArrayView(fragment).sliced(headerSize));
+            if (!start) return false;
+        } else if (type == "mdat") {
+            used += fragment.size();
+            ring.push_back({*start, std::exchange(fragment, {})});
             start.reset();
             while (used > byteLimit || (ring.size() > 1 &&
                    ring.back().start - ring[1].start >= historyTicks)) {
@@ -102,12 +138,19 @@ void Replay::request(const QString &folder, const QString &app)
     requestedFolder = folder;
     requestedApp = app;
     requestTimer.start();
+#ifdef Q_OS_WIN
+    requestQpc = performanceCounter();
+#endif
 }
 
 void Replay::queueSave()
 {
     Save snapshot;
     snapshot.readyTimer.start();
+#ifdef Q_OS_WIN
+    snapshot.requestQpc = requestQpc;
+    snapshot.snapshotQpc = performanceCounter();
+#endif
     snapshot.folder = requestedFolder;
     snapshot.app = requestedApp;
     snapshot.timer = requestTimer;
@@ -146,17 +189,33 @@ void Replay::finishSave(bool success, const QString &path)
 {
     const auto &snapshot = saves.front();
     if (success) {
+#ifdef Q_OS_WIN
+        const auto publishedQpc = performanceCounter();
+#endif
         publishedBoundary = snapshot.lastFragment;
+        // Only published fragments are ineligible for a retry.
+        while (!ring.empty() && ring.front().start <= *publishedBoundary) {
+            used -= ring.front().data.size();
+            ring.pop_front();
+        }
         const auto elapsed = snapshot.timer.elapsed();
         const auto readyToPublished = snapshot.readyTimer.elapsed();
         const bool queued = queue.add(path);
         if (!queued) qWarning() << "Clip saved, but could not add it to Clips to Trim:" << path;
         qInfo() << "Saved" << path << "in" << elapsed << "ms";
-        const QJsonObject message{{"event", "clip_saved"}, {"path", path}, {"app", snapshot.app}, {"elapsed_ms", elapsed},
+        QJsonObject message{{"event", "clip_saved"}, {"path", path}, {"app", snapshot.app}, {"elapsed_ms", elapsed},
                                   {"snapshot_to_publish_ms", readyToPublished}, {"fragment_bytes", snapshot.bytes},
                                   {"peak_writer_queue_bytes", snapshot.peakWriterBytes}, {"enqueue_ns", snapshot.enqueueNs},
                                   {"queued", queued}, {"first_fragment_ms", snapshot.firstFragment / 90},
                                   {"last_fragment_ms", snapshot.lastFragment / 90}};
+#ifdef Q_OS_WIN
+        LARGE_INTEGER frequency;
+        QueryPerformanceFrequency(&frequency);
+        message.insert("request_qpc", snapshot.requestQpc);
+        message.insert("snapshot_qpc", snapshot.snapshotQpc);
+        message.insert("published_qpc", publishedQpc);
+        message.insert("qpc_frequency", qint64(frequency.QuadPart));
+#endif
         QTextStream(stdout) << QJsonDocument(message).toJson(QJsonDocument::Compact) << Qt::endl;
     } else {
         qWarning() << "Save failed" << path;

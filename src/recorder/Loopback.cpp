@@ -10,6 +10,7 @@
 #include <mmdeviceapi.h>
 #include <audioclient.h>
 #include <wrl/client.h>
+#include <algorithm>
 #include <memory>
 
 using Microsoft::WRL::ComPtr;
@@ -24,10 +25,11 @@ void check(HRESULT hr)
 
 void writeBytes(const void *data, DWORD size)
 {
+    static const HANDLE output = GetStdHandle(STD_OUTPUT_HANDLE);
     auto bytes = static_cast<const char *>(data);
     while (size) {
         DWORD written = 0;
-        if (!WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), bytes, size, &written, nullptr))
+        if (!WriteFile(output, bytes, size, &written, nullptr))
             throw static_cast<HRESULT>(HRESULT_FROM_WIN32(GetLastError()));
         if (!written) throw pipeClosed;
         bytes += written;
@@ -48,14 +50,19 @@ void streamDefaultOutput()
                            IID_PPV_ARGS(devices.GetAddressOf())));
     ComPtr<IMMDevice> device;
     check(devices->GetDefaultAudioEndpoint(eRender, eConsole, device.GetAddressOf()));
+    std::unique_ptr<void, decltype(&CloseHandle)> packetReady(
+        CreateEventW(nullptr, FALSE, FALSE, nullptr), CloseHandle);
+    if (!packetReady) check(HRESULT_FROM_WIN32(GetLastError()));
     ComPtr<IAudioClient> input, clock;
     check(device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
                            reinterpret_cast<void **>(input.GetAddressOf())));
     WAVEFORMATEX *raw = nullptr;
     check(input->GetMixFormat(&raw));
     std::unique_ptr<WAVEFORMATEX, decltype(&CoTaskMemFree)> format(raw, CoTaskMemFree);
-    check(input->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK,
-                            1000000, 0, raw, nullptr));
+    check(input->Initialize(AUDCLNT_SHAREMODE_SHARED,
+                            AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                            0, 0, raw, nullptr));
+    check(input->SetEventHandle(packetReady.get()));
 
     // Keep the endpoint clock running during quiet passages so silence has
     // duration too. Both clients use the endpoint's native mix format.
@@ -68,6 +75,8 @@ void streamDefaultOutput()
     check(input->GetService(IID_PPV_ARGS(capture.GetAddressOf())));
     UINT32 capacity;
     check(clock->GetBufferSize(&capacity));
+    // Refill halfway through the actual render buffer, with a 50 ms ceiling.
+    const auto refillMs = std::clamp<qint64>(qint64(capacity) * 500 / raw->nSamplesPerSec, 1, 50);
     auto fillSilence = [&]{
         UINT32 padding;
         check(clock->GetCurrentPadding(&padding));
@@ -90,15 +99,32 @@ void streamDefaultOutput()
 
     check(input->Start());
     check(clock->Start());
+    QDeadlineTimer refill(refillMs, Qt::PreciseTimer);
     const char silence = raw->wBitsPerSample == 8 ? char(0x80) : char(0);
-    QByteArray zeros;
+    constexpr DWORD silenceFrames = 4096;
+    const QByteArray zeros(silenceFrames * raw->nBlockAlign, silence);
+    auto writeSilence = [&](UINT64 frames) {
+        while (frames) {
+            const auto count = DWORD(qMin<UINT64>(frames, silenceFrames));
+            writeBytes(zeros.constData(), count * raw->nBlockAlign);
+            frames -= count;
+        }
+    };
     UINT64 expectedPosition = 0;
     bool havePosition = false;
     for (;;) {
-        fillSilence();
+        if (refill.hasExpired()) {
+            fillSilence();
+            refill.setRemainingTime(refillMs, Qt::PreciseTimer);
+        }
         UINT32 available;
         check(capture->GetNextPacketSize(&available));
-        if (!available) { Sleep(5); continue; }
+        if (!available) {
+            // Even without a capture event, wake in time to feed the silent renderer.
+            const auto result = WaitForSingleObject(packetReady.get(), DWORD(refill.remainingTime()));
+            if (result == WAIT_FAILED) check(HRESULT_FROM_WIN32(GetLastError()));
+            continue;
+        }
         BYTE *samples;
         UINT32 frames;
         DWORD flags;
@@ -108,17 +134,10 @@ void streamDefaultOutput()
         if (havePosition && position > expectedPosition &&
             !(flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR)) {
             // Keep lost samples from moving all subsequent audio earlier.
-            UINT64 missing = position - expectedPosition;
-            zeros.fill(silence, raw->nBlockAlign * 4096);
-            while (missing) {
-                const DWORD count = DWORD(qMin<UINT64>(missing, 4096));
-                writeBytes(zeros.constData(), count * raw->nBlockAlign);
-                missing -= count;
-            }
+            writeSilence(position - expectedPosition);
         }
         if (flags & AUDCLNT_BUFFERFLAGS_SILENT) {
-            zeros.fill(silence, size);
-            writeBytes(zeros.constData(), size);
+            writeSilence(frames);
         } else {
             writeBytes(samples, size);
         }
