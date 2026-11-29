@@ -17,12 +17,16 @@ from analyze_save_frames import analyze, describe, read_frames
 @contextmanager
 def launch(command, log_path, *, controls=False):
     # Close the controller pipe on failure too, so the recorder can finish its clips.
-    with log_path.open("wb") as log, subprocess.Popen(
-        [str(part) for part in command], stdout=log, stderr=subprocess.STDOUT,
-        stdin=subprocess.PIPE if controls else subprocess.DEVNULL,
-        creationflags=subprocess.CREATE_NO_WINDOW,
-        env=dict(os.environ, QT_FORCE_STDERR_LOGGING="1"),
-    ) as process:
+    with log_path.open("wb") as log:
+        try:
+            process = subprocess.Popen(
+                [str(part) for part in command], stdout=log, stderr=subprocess.STDOUT,
+                stdin=subprocess.PIPE if controls else subprocess.DEVNULL,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+                env=dict(os.environ, QT_FORCE_STDERR_LOGGING="1"),
+            )
+        except OSError as exc:
+            raise ValueError(f"Could not launch {command[0]} for {log_path.name}. {exc}") from exc
         try:
             yield process
         finally:

@@ -120,7 +120,7 @@ Build the scene and recorder from a Windows developer terminal with the project'
 cmake --build build-x64 --config Release --target klippit-benchmark-scene klippit-record
 ~~~
 
-Use a new output directory, the PresentMon console executable, two recorder builds, and the hardware encoder used on this PC. Both recorder builds need the benchmark control option and the save timestamps. For an older performance baseline, build that revision with the same benchmark instrumentation applied. With a multi-config CMake generator, add the configuration subdirectory to the executable paths.
+Use a new output directory, the standalone x64 PresentMon console executable from the [release assets](https://github.com/GameTechDev/PresentMon/releases), two recorder builds, and the hardware encoder used on this PC. Run the PresentMon executable with `--help` to check that it lists `--qpc_time` and `--v2_metrics` before starting the benchmark. Both recorder builds need the benchmark control option and the save timestamps. For an older performance baseline, build that revision with the same benchmark instrumentation applied. With a multi-config CMake generator, add the configuration subdirectory to the executable paths.
 
 ~~~powershell
 py -3 benchmarks/run_gpu_benchmark.py "$env:TEMP\klippit-gpu-01" --scene ".\build-x64\klippit-benchmark-scene.exe" --presentmon "C:\tools\PresentMon.exe" --baseline "C:\builds\baseline\klippit-record.exe" --candidate ".\build-x64\klippit-record.exe" --encoder h264_nvenc

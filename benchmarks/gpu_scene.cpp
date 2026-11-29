@@ -6,6 +6,7 @@
 
 #include <chrono>
 #include <cstdio>
+#include <memory>
 #include <string>
 #include <stdexcept>
 #include <thread>
@@ -163,6 +164,11 @@ void renderScene(int cap, int steps)
     context->VSSetShader(vertex.Get(), nullptr, 0);
     context->PSSetShader(pixel.Get(), nullptr, 0);
     context->PSSetConstantBuffers(0, 1, constants.GetAddressOf());
+    std::unique_ptr<void, decltype(&CloseHandle)> frameTimer(
+        cap ? CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                    TIMER_MODIFY_STATE | SYNCHRONIZE)
+            : nullptr,
+        CloseHandle);
     ShowWindow(window, SW_SHOW);
     const auto start = Clock::now();
     const auto framePeriod = cap ? std::chrono::microseconds(1000000 / cap) : std::chrono::microseconds(0);
@@ -180,11 +186,26 @@ void renderScene(int cap, int steps)
         context->Draw(3, 0);
         check(swap->Present(0, tearing ? DXGI_PRESENT_ALLOW_TEARING : 0), "Present frame");
         if (!ready) {
-            std::printf("scene_ready %ld %ld tearing=%d\n", width, height, tearing);
+            const char *pacing = frameTimer ? "high-resolution" : cap ? "sleep" : "uncapped";
+            std::printf("scene_ready %ld %ld tearing=%d pacing=%s\n", width, height, tearing, pacing);
             std::fflush(stdout);
             ready = true;
         }
-        if (cap) std::this_thread::sleep_until(frameStart + framePeriod);
+        if (cap) {
+            const auto deadline = frameStart + framePeriod;
+            const auto remaining = deadline - Clock::now();
+            if (remaining <= Clock::duration::zero()) continue;
+            if (frameTimer) {
+                using TimerTicks = std::chrono::duration<LONGLONG, std::ratio<1, 10000000>>;
+                LARGE_INTEGER due{};
+                due.QuadPart = -std::chrono::ceil<TimerTicks>(remaining).count();
+                if (!SetWaitableTimer(frameTimer.get(), &due, 0, nullptr, nullptr, FALSE) ||
+                    WaitForSingleObject(frameTimer.get(), INFINITE) != WAIT_OBJECT_0)
+                    throw std::runtime_error("Could not wait for the frame pacing timer");
+            } else {
+                std::this_thread::sleep_until(deadline);
+            }
+        }
     }
 }
 } // namespace
