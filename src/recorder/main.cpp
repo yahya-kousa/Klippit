@@ -63,6 +63,7 @@ int main(int argc, char **argv)
         {"replay", "Keep recent encoded video in RAM (configurable shortcut saves, Ctrl+Shift+End or console Q stops)."},
         {"desktop-audio", "Capture the default Windows playback device."},
         {"mic", "Include this DirectShow microphone along with desktop audio.", "device"},
+        {"mic-gain-db", "Boost the microphone by 0-30 dB.", "dB"},
         {"separate-mic", "Store desktop and microphone on separate tracks."},
         {"audio-device", "Capture sound from the named Windows DirectShow recording device.", "name"},
         {"encoder", "auto, h264_nvenc, h264_amf, or h264_qsv", "name", "auto"},
@@ -101,8 +102,11 @@ int main(int argc, char **argv)
     const bool mic = cli.isSet("mic");
     const bool desktop = cli.isSet("desktop-audio") || mic;
     const bool separate = cli.isSet("separate-mic");
+    bool validMicGain = true;
+    const int micGainDb = cli.isSet("mic-gain-db") ? cli.value("mic-gain-db").toInt(&validMicGain) : 0;
     if ((desktop && cli.isSet("audio-device")) || (mic && cli.value("mic").trimmed().isEmpty()) ||
-        (separate && !mic)) cli.showHelp(2);
+        (separate && !mic) || (cli.isSet("mic-gain-db") && !mic) ||
+        !validMicGain || micGainDb < 0 || micGainDb > 30) cli.showHelp(2);
 
     const QFileInfo output(paths.first());
     if (output.exists()) {
@@ -152,13 +156,17 @@ int main(int argc, char **argv)
                    << "-i" << "audio=" + cli.value("mic");
         }
         inputs << "-map" << "0:v:0";
+        const auto micGainFilter = QStringLiteral("volume=%1dB").arg(micGainDb);
         if (mic && !separate) {
-            inputs << "-filter_complex" << "[1:a]aformat=channel_layouts=stereo[d];[2:a]aformat=channel_layouts=stereo[m];"
-                      "[d][m]amix=inputs=2:duration=first[mixed]"
+            const auto micFormat = QStringLiteral("[2:a]aformat=channel_layouts=stereo") +
+                (micGainDb ? QStringLiteral(",") + micGainFilter : QString());
+            inputs << "-filter_complex" << (QStringLiteral("[1:a]aformat=channel_layouts=stereo[d];") +
+                      micFormat + QStringLiteral("[m];[d][m]amix=inputs=2:duration=first[mixed]"))
                    << "-map" << "[mixed]";
         } else {
             inputs << "-map" << "1:a:0";
             if (mic) inputs << "-map" << "2:a:0";
+            if (micGainDb) inputs << "-filter:a:1" << micGainFilter;
         }
         args << "-c:a" << "aac" << "-ar" << "48000" << "-ac" << "2" << "-b:a" << "192k";
     } else {
@@ -189,7 +197,7 @@ int main(int argc, char **argv)
         return 1;
     }
     const QJsonObject result{{"platform", QSysInfo::prettyProductName()}, {"file", output.absoluteFilePath()},
-        {"desktop_audio", desktop}, {"mic", cli.value("mic")}, {"separate_mic", separate},
+        {"desktop_audio", desktop}, {"mic", cli.value("mic")}, {"mic_gain_db", micGainDb}, {"separate_mic", separate},
         {"audio_device", audioDevice}, {"capture", capture}, {"encoder", encoder}, {"target_mbps", bitrate}, {"target_fps", fps},
         {"requested_seconds", 15}, {"record_and_finalize_ms", timer.elapsed()}};
     QTextStream(stdout) << QJsonDocument(result).toJson();
