@@ -23,6 +23,7 @@ struct Settings {
     Audio audio = Desktop;
     QString mic;
     QString micLabel;
+    int micGainDb = 0;
 };
 
 struct AudioDevice {
@@ -71,6 +72,7 @@ Settings load()
     if (parseReplayHotkey(shortcut)) result.shortcut = shortcut;
     result.mic = values.value("mic").toString().trimmed();
     result.micLabel = values.value("mic_label", result.mic).toString();
+    result.micGainDb = std::clamp(values.value("mic_gain_db", 0).toInt(), 0, 30);
     const int audio = values.value("audio", Desktop).toInt();
     if (audio == VideoOnly || ((audio == Mixed || audio == Separate) && !result.mic.isEmpty()))
         result.audio = Audio(audio);
@@ -84,7 +86,8 @@ QStringList replaySettingsArguments()
     QStringList args{"--history", QString::number(settings.history), "--save-hotkey", settings.shortcut,
                      "--fps", QString::number(settings.fps), "--bitrate", QString::number(settings.bitrate)};
     if (settings.audio == Desktop) args << "--desktop-audio";
-    if (settings.audio == Mixed || settings.audio == Separate) args << "--mic" << settings.mic;
+    if (settings.audio == Mixed || settings.audio == Separate)
+        args << "--mic" << settings.mic << "--mic-gain-db" << QString::number(settings.micGainDb);
     if (settings.audio == Separate) args << "--separate-mic";
     return args;
 }
@@ -135,12 +138,18 @@ SaveReplaySettings createReplaySettingsPage(QWidget &page)
     micLayout->setContentsMargins(0, 0, 0, 0);
     micLayout->addWidget(mic, 1);
     micLayout->addWidget(refresh);
+    auto *micGain = new QSpinBox;
+    micGain->setRange(0, 30);
+    micGain->setSuffix(" dB");
+    micGain->setValue(settings.micGainDb);
+    micGain->setToolTip("Boosts only the microphone. If loud speech distorts, reduce the gain.");
     auto *deviceStatus = new QLabel;
     deviceStatus->setWordWrap(true);
     basic->addRow("Replay history", history);
     basic->addRow("Save hotkey", shortcut);
     basic->addRow("Audio", audio);
     basic->addRow("Microphone", micRow);
+    basic->addRow("Microphone gain", micGain);
     basic->addRow(deviceStatus);
 
     struct MicrophoneProbe : QProcess {
@@ -164,6 +173,7 @@ SaveReplaySettings createReplaySettingsPage(QWidget &page)
         const bool micMode = audio->currentIndex() >= Mixed;
         const bool scanning = deviceProbe->state() != QProcess::NotRunning;
         basic->setRowVisible(micRow, micMode);
+        basic->setRowVisible(micGain, micMode);
         basic->setRowVisible(deviceStatus, micMode && !deviceStatus->text().isEmpty());
         mic->setEnabled(!scanning && mic->count() > 0);
         refresh->setEnabled(!scanning);
@@ -262,6 +272,7 @@ SaveReplaySettings createReplaySettingsPage(QWidget &page)
         stored.setValue(settingsKey, QVariantMap{{"history", history->value()}, {"shortcut", settings.shortcut},
                         {"audio", audio->currentIndex()}, {"mic", device.isEmpty() ? settings.mic : device},
                         {"mic_label", device.isEmpty() ? settings.micLabel : mic->currentData(Qt::UserRole + 1).toString()},
+                        {"mic_gain_db", micGain->value()},
                         {"fps", fps->value()}, {"bitrate", bitrate->value()}});
         if (key != settings.shortcut) newHotkey = key;
         return {};
