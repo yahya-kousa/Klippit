@@ -57,7 +57,7 @@ int main(int argc, char **argv)
     cli.addHelpOption();
     cli.addPositionalArgument("output.mkv", "New output file");
     cli.addOptions({
-        {"save-hotkey", "Global save shortcut such as Ctrl+Shift+F9", "shortcut", defaultReplayHotkey},
+        {"save-hotkey", "Global save shortcut such as F13 or Ctrl+Shift+F9", "shortcut", defaultReplayHotkey},
         {"history", "Replay history in seconds (1-300)", "seconds", "15"},
         {"buffer-mib", "Encoded replay history memory limit (1-2048 MiB)", "MiB"},
         {"replay", "Keep recent encoded video in RAM (configurable shortcut saves, Ctrl+Shift+End or console Q stops)."},

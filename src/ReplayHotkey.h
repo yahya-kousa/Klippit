@@ -27,7 +27,6 @@ inline std::optional<ReplayHotkey> parseReplayHotkey(const QString &text)
         if (!modifier || (result.modifiers & modifier)) return {};
         result.modifiers |= modifier;
     }
-    if (!result.modifiers) return {};
     if (key.size() == 1 && ((key[0] >= 'A' && key[0] <= 'Z') || (key[0] >= '0' && key[0] <= '9'))) {
         result.key = key[0].unicode();
     } else if (key.startsWith('F')) {

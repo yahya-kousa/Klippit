@@ -260,7 +260,7 @@ SaveReplaySettings createReplaySettingsPage(QWidget &page)
     return [=](QSettings &stored, const QList<QKeySequence> &editorKeys, QString &newHotkey) -> QString {
         const auto key = shortcut->keySequence().toString(QKeySequence::PortableText);
         if (!parseReplayHotkey(key))
-            return "Use Ctrl, Alt, or Shift with a letter, digit, or function key. Windows reserves F12.";
+            return "Choose a letter, digit, or function key. Ctrl, Alt, and Shift are optional. Windows reserves F12.";
         const auto previousKey = QKeySequence::fromString(settings.shortcut, QKeySequence::PortableText);
         if (editorKeys.contains(shortcut->keySequence()) || editorKeys.contains(previousKey))
             return "An editor shortcut conflicts with the replay save hotkey. Choose a different key combination.";
