@@ -75,11 +75,13 @@ int main(int argc, char **argv)
     managed.setFlags(QCommandLineOption::HiddenFromHelp);
     cli.addOption(managed);
     cli.addOption({"benchmark", "Control replay via stdin for automated benchmarks."});
+    cli.addOption({"benchmark-passthrough", "Preserve source video timestamps during a replay benchmark."});
     cli.process(app);
     const int history = cli.value("history").toInt();
     const int configuredMiB = cli.value("buffer-mib").toInt();
     const bool replay = cli.isSet("replay");
     if ((!replay && (cli.isSet("history") || cli.isSet("buffer-mib") || cli.isSet("save-hotkey") || cli.isSet(managed) || cli.isSet("benchmark"))) ||
+        (cli.isSet("benchmark-passthrough") && !cli.isSet("benchmark")) ||
         history < 1 || history > 300 ||
         (cli.isSet("buffer-mib") && (configuredMiB < 1 || configuredMiB > 2048)))
         cli.showHelp(2);
@@ -127,9 +129,14 @@ int main(int argc, char **argv)
     QStringList args;
     for (const auto &candidate : candidates) {
         args = QStringList{"-c:v", candidate, "-b:v", QString::number(bitrate) + "M",
-                                  "-g", QString::number(fps), "-fps_mode:v", "passthrough"};
-        // Preserve desktop capture timing between nominal frame ticks.
-        if (candidate == "h264_nvenc") args << "-enc_time_base:v" << "demux";
+                                  "-g", QString::number(fps)};
+        if (cli.isSet("benchmark-passthrough")) {
+            args << "-fps_mode:v" << "passthrough";
+            // Preserve desktop capture timing between nominal frame ticks.
+            if (candidate == "h264_nvenc") args << "-enc_time_base:v" << "demux";
+        } else {
+            args << "-fps_mode:v" << "cfr" << "-r:v" << QString::number(fps);
+        }
         if (run(QStringList{"-nostdin", "-hide_banner", "-loglevel", "error"} + input + args + QStringList{"-frames:v", "1", "-f", "null", "-"}, 10000)) {
             encoder = candidate;
             break;
