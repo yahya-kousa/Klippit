@@ -20,6 +20,8 @@ Auto selection tries h264_nvenc, h264_amf, and h264_qsv. Use `--encoder` to pin 
 4. After each trial, run the clip inspector on the saved media from either recorder. It decodes the first video stream and reports frame count, presentation timestamp intervals, and how often a gap exceeded 1.5 target frame periods. A fixed-rate recorder can repeat images while producing perfectly spaced timestamps. These counts describe the saved file and cannot establish dropped game frames or unique captured images.
 5. Keep the raw reports with the hardware and workload notes. For a public or résumé claim, give the measured value, comparison baseline, units, trial count, and test configuration. Disk recording here measures continuous capture. Rolling-buffer save latency needs a later experiment once that feature exists.
 
+To compare replay timing modes, quit any running replay and pass the same freshly built recorder as both `--baseline` and `--candidate` to `run_gpu_benchmark.py`. Add `--baseline-passthrough --resources`. The candidate uses the recorder's default constant frame rate. Install `psutil` for resource sampling. The run saves one-second recorder process-tree CPU and working-set samples, Windows GPU engine counters, frame timings, clip sizes and save latencies. Brief save-process activity can fall between samples. GPU percentages describe the busiest engine of each reported type, averaged across samples.
+
 ## RAM replay mode (experimental)
 
 Build the updated Windows recorder and run it from the project directory:

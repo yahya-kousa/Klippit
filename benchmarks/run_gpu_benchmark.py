@@ -1,6 +1,7 @@
 """Run frame-pacing comparisons on a Windows PC with a hardware capture encoder."""
 import argparse
 from contextlib import ExitStack, contextmanager
+import csv
 import hashlib
 import json
 import os
@@ -65,15 +66,17 @@ def wait_ready(process, log_path, marker, timeout):
     raise ValueError(f"Timed out waiting for {marker}. See {log_path}.")
 
 
-def wait_until(deadline, scene, recorder=None):
+def wait_until(deadline, scene, recorder=None, sample=None):
     while time.monotonic() < deadline:
         check_running(scene, "GPU scene")
         if recorder:
             check_running(recorder, "Recorder")
+        if sample:
+            sample()
         time.sleep(max(0, min(0.1, deadline - time.monotonic())))
 
 
-def run_trial(args, directory, cap, executable):
+def run_trial(args, directory, cap, name, executable):
     directory.mkdir()
     trace = directory / "frames.csv"
     scene_log = directory / "scene.log"
@@ -87,6 +90,8 @@ def run_trial(args, directory, cap, executable):
                             "--bitrate", args.bitrate, directory / "replay.mkv"]
         if args.desktop_audio:
             recorder_command.append("--desktop-audio")
+        if args.baseline_passthrough and name == "baseline":
+            recorder_command.append("--benchmark-passthrough")
     save_offsets = [args.seconds * fraction / 4 for fraction in (1, 2, 3)]
     with ExitStack() as processes:
         scene = processes.enter_context(launch(scene_command, scene_log))
@@ -102,18 +107,60 @@ def run_trial(args, directory, cap, executable):
                               "--session_name", f"Klippit-{uuid.uuid4().hex}", "--output_file", trace]
         started = time.monotonic()
         presentmon = processes.enter_context(launch(presentmon_command, presentmon_log))
+        samples = []
+        cpu_seconds = 0
+        previous_cpu = {}
+        gpu = None
+        if args.resources:
+            gpu_path = directory / "gpu.csv"
+            gpu = processes.enter_context(launch(
+                ["typeperf", r"\GPU Engine(*)\Utilization Percentage",
+                 "-si", "1", "-sc", args.seconds, "-f", "CSV", "-o", gpu_path],
+                directory / "gpu.log"))
+            if recorder:
+                import psutil
+                root = psutil.Process(recorder.pid)
+
+        def sample():
+            nonlocal cpu_seconds
+            elapsed = time.monotonic() - started
+            if samples and elapsed - samples[-1]["elapsed_s"] < 1:
+                return
+            rss = 0
+            pids = []
+            for process in [root, *root.children(recursive=True)]:
+                try:
+                    times = process.cpu_times()
+                    memory = process.memory_info().rss
+                except psutil.NoSuchProcess:
+                    continue
+                total = times.user + times.system
+                cpu_seconds += total - previous_cpu.get(process.pid, total if not samples else 0)
+                previous_cpu[process.pid] = total
+                rss += memory
+                pids.append(process.pid)
+            samples.append({"elapsed_s": elapsed, "rss_bytes": rss, "cpu_s": cpu_seconds, "pids": pids})
+
+        sample_resources = sample if args.resources and recorder else None
         for offset in save_offsets:
-            wait_until(started + offset, scene, recorder)
+            wait_until(started + offset, scene, recorder, sample_resources)
             check_running(presentmon, "PresentMon")
             if recorder:
                 recorder.stdin.write(b"save\n")
                 recorder.stdin.flush()
+        if args.resources:
+            wait_until(started + args.seconds, scene, recorder, sample_resources)
         if presentmon.wait(timeout=args.seconds + 15):
             raise ValueError(f"PresentMon failed. See {presentmon_log}.")
         if "overflowed present events" in presentmon_log.read_text(encoding="utf-8", errors="replace").lower():
             raise ValueError(f"PresentMon lost events. See {presentmon_log}. "
                              "Retry with --mode capped --cap 240.")
         check_running(scene, "GPU scene")
+        if gpu:
+            if gpu.wait(timeout=10):
+                print(f"GPU counters unavailable. See {directory / 'gpu.log'}.", flush=True)
+            else:
+                gpu_usage = summarize_gpu(gpu_path, {pid for row in samples for pid in row["pids"]})
         if recorder:
             check_running(recorder, "Recorder")
             recorder.stdin.close()
@@ -135,6 +182,17 @@ def run_trial(args, directory, cap, executable):
             result["saves"] = analyze(trace, recorder_log, 2, scene.pid, swap_chain)
             if len(result["saves"]["saves"]) != len(save_offsets):
                 raise ValueError(f"Expected {len(save_offsets)} saves with complete frame windows. See {recorder_log}.")
+            for save in result["saves"]["saves"]:
+                save["save_ms"] = save["request_to_snapshot_ms"] + save["snapshot_to_publish_ms"]
+                save["clip_mib"] = Path(save["path"]).stat().st_size / 1024**2
+        if gpu and not gpu.returncode:
+            result["resources"] = gpu_usage
+        if samples:
+            (directory / "process-resources.json").write_text(json.dumps(samples, indent=2) + "\n", encoding="utf-8")
+            result.setdefault("resources", {}).update(
+                cpu_percent_of_one_core=100 * cpu_seconds / (samples[-1]["elapsed_s"] - samples[0]["elapsed_s"]),
+                peak_sampled_tree_rss_mib=max(row["rss_bytes"] for row in samples) / 1024**2,
+            )
         (directory / "result.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
         return result
 
@@ -155,6 +213,40 @@ def executable_hash(path):
     return digest.hexdigest()
 
 
+def summarize_gpu(path, recorder_pids):
+    import re
+    with path.open(encoding="mbcs", newline="") as stream:
+        header, *rows = csv.reader(stream)
+    columns = []
+    for index, column in enumerate(header):
+        match = re.search(r"pid_(\d+)_(luid_.*?_engtype_(3D|VideoEncode))\)", column, re.I)
+        if match:
+            pid, engine, kind = match.groups()
+            columns.append((index, engine, kind.lower(), int(pid) in recorder_pids))
+    result = {}
+    for kind in ("3d", "videoencode"):
+        for recorder_only in (False, True):
+            selected = [(i, engine) for i, engine, category, owned in columns
+                        if category == kind and (owned or not recorder_only)]
+            if not selected:
+                continue
+            busy = []
+            for row in rows:
+                engines = {}
+                for index, engine in selected:
+                    try:
+                        usage = float(row[index])
+                    except (IndexError, ValueError):
+                        continue
+                    engines[engine] = engines.get(engine, 0) + usage
+                if engines:
+                    busy.append(max(engines.values()))
+            if busy:
+                scope = "recorder" if recorder_only else "system"
+                result[f"{scope}_{kind}_busiest_engine_mean_percent"] = statistics.mean(busy)
+    return result
+
+
 def summarize(rows):
     summary = {}
     for metric in ("median_ms", "p99_ms", "max_ms"):
@@ -162,6 +254,12 @@ def summarize(rows):
         summary[metric] = {"median": statistics.median(values), "min": min(values), "max": max(values)}
     saves = [save for row in rows if "saves" in row for save in row["saves"]["saves"]
              if not save["other_save_in_window"]]
+    resources = [row.get("resources", {}) for row in rows]
+    for group in (resources, [{key: save[key] for key in ("save_ms", "clip_mib")} for save in saves]):
+        for metric in sorted({metric for row in group for metric in row}):
+            values = [row[metric] for row in group if metric in row]
+            summary[metric] = {"median": statistics.median(values), "min": min(values),
+                               "max": max(values), "sample_count": len(values)}
     for phase in ("before", "waiting_for_fragment", "snapshot_to_publication", "after"):
         values = [save[phase]["p99_ms"] for save in saves if save[phase]["frames"]]
         if values:
@@ -181,6 +279,8 @@ def main():
     parser.add_argument("--candidate", type=Path, required=True, help="Candidate klippit-record.exe")
     parser.add_argument("--encoder", choices=["h264_nvenc", "h264_amf", "h264_qsv"], required=True)
     parser.add_argument("--desktop-audio", action="store_true")
+    parser.add_argument("--baseline-passthrough", action="store_true", help="Preserve source timestamps on the baseline")
+    parser.add_argument("--resources", action="store_true", help="Sample recorder CPU/RAM (requires psutil) and GPU engines")
     parser.add_argument("--display", type=int, default=0, help="DXGI output corresponding to the primary monitor")
     parser.add_argument("--capture-fps", type=int, default=60)
     parser.add_argument("--bitrate", type=int, default=30, help="Capture target in Mbit/s")
@@ -199,6 +299,14 @@ def main():
             1 <= args.capture_fps <= 240 and 1 <= args.bitrate <= 500 and args.display >= 0):
         parser.error("Invalid repeat count, timing, FPS, capture settings, or shader step count.")
     try:
+        if args.resources:
+            try:
+                import psutil
+            except ImportError as exc:
+                raise ValueError("--resources requires psutil.") from exc
+            if any((process.info["name"] or "").lower() == "klippit-record.exe"
+                   for process in psutil.process_iter(["name"])):
+                raise ValueError("Quit any running Klippit replay before measuring recorder-off performance.")
         for name in ("scene", "presentmon", "baseline", "candidate"):
             path = getattr(args, name).resolve(strict=True)
             if not path.is_file():
@@ -227,7 +335,7 @@ def main():
                 for name, executable in conditions[rotate:] + conditions[:rotate]:
                     directory = root / f"cap-{cap}-{repeat + 1:02d}-{name}"
                     print(f"Running {directory.name}", flush=True)
-                    trials[name].append(run_trial(args, directory, cap, executable))
+                    trials[name].append(run_trial(args, directory, cap, name, executable))
             report[f"cap_{cap}"] = {name: summarize(rows) for name, rows in trials.items()}
             (root / "summary.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
         print(f"Report saved to {root / 'summary.json'}")
