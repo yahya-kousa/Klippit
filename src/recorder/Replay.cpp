@@ -55,7 +55,7 @@ bool registerSaveHotkey(int id, const ReplayHotkey &hotkey)
 #endif
 
 int recordReplay(QStringList args, const QString &firstPath, bool desktop, int historySeconds, qint64 bufferBytes, bool managed, const QString &saveHotkey,
-                 bool benchmark)
+                 bool benchmark, bool mixAudioOnSave)
 {
     const bool controlled = managed || benchmark;
     QString activeHotkey = saveHotkey;
@@ -99,7 +99,7 @@ int recordReplay(QStringList args, const QString &firstPath, bool desktop, int h
 #endif
     const auto queue = benchmark ? ClipQueue(QFileInfo(firstPath).dir().filePath("clip-queue"))
                                  : ClipQueue();
-    Replay replay(firstPath, bufferBytes, historySeconds, queue);
+    Replay replay(firstPath, bufferBytes, historySeconds, queue, mixAudioOnSave);
     QProcess capture;
     bool valid = true;
     QObject::connect(&capture, &QProcess::readyReadStandardOutput, [&]{

@@ -50,9 +50,10 @@ std::optional<qint64> decodeTime(QByteArrayView boxes)
 
 } // namespace
 
-Replay::Replay(QString path, qint64 maxHistoryBytes, int historySeconds, ClipQueue clipQueue)
+Replay::Replay(QString path, qint64 maxHistoryBytes, int historySeconds, ClipQueue clipQueue,
+               bool mixAudioOnSave)
     : queue(std::move(clipQueue)), firstPath(std::move(path)), byteLimit(maxHistoryBytes),
-      historyTicks(historySeconds * replayTimescale)
+      historyTicks(historySeconds * replayTimescale), mixAudioOnSave(mixAudioOnSave)
 {
     QObject::connect(&writer, &QProcess::bytesWritten, &writer, [this] { feedWriter(); });
     QObject::connect(&writer, &QProcess::errorOccurred, &writer, [this](QProcess::ProcessError error) {
@@ -259,8 +260,18 @@ void Replay::writeNext()
             finishSave(published, path);
         }, Qt::SingleShotConnection);
     writer.setProcessChannelMode(QProcess::ForwardedErrorChannel);
-    writer.start("ffmpeg", {"-nostdin","-v","error","-f","mp4","-i","pipe:0",
-                            "-map","0:v:0","-map","0:a?","-c","copy",temp});
+    QStringList args{"-nostdin", "-v", "error", "-f", "mp4", "-i", "pipe:0", "-map", "0:v:0"};
+    if (mixAudioOnSave) {
+        // Replay fragments can begin at different timestamps on each audio track.
+        args << "-filter_complex"
+             << "[0:a:0]aresample=48000:async=1:first_pts=0[desktop];"
+                "[0:a:1]aresample=48000:async=1:first_pts=0[mic];"
+                "[desktop][mic]amix=inputs=2:duration=first[mixed]"
+             << "-map" << "[mixed]" << "-c:v" << "copy" << "-c:a" << "aac" << "-b:a" << "192k";
+    } else {
+        args << "-map" << "0:a?" << "-c" << "copy";
+    }
+    writer.start("ffmpeg", args << temp);
     if (!writer.waitForStarted()) {
         QObject::disconnect(connection);
         QDir().rmdir(dir);
