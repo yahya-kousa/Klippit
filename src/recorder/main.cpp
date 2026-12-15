@@ -164,7 +164,7 @@ int main(int argc, char **argv)
         }
         inputs << "-map" << "0:v:0";
         const auto micGainFilter = QStringLiteral("volume=%1dB").arg(micGainDb);
-        if (mic && !separate) {
+        if (mic && !separate && !replay) {
             const auto micFormat = QStringLiteral("[2:a]aformat=channel_layouts=stereo") +
                 (micGainDb ? QStringLiteral(",") + micGainFilter : QString());
             inputs << "-filter_complex" << (QStringLiteral("[1:a]aformat=channel_layouts=stereo[d];") +
@@ -186,7 +186,7 @@ int main(int argc, char **argv)
         const qint64 estimate = (qint64(bitrate) * (history + 1) * 156250 + mib - 1) / mib;
         const qint64 limitMiB = cli.isSet("buffer-mib") ? configuredMiB : std::clamp<qint64>(estimate, 96, 2048);
         return recordReplay(args, output.absoluteFilePath(), desktop, history, limitMiB * mib, cli.isSet(managed), saveHotkey,
-                            cli.isSet("benchmark"));
+                            cli.isSet("benchmark"), mic && !separate);
     }
     QTemporaryDir staging(output.dir().filePath(".klippit-record-XXXXXX"));
     if (!staging.isValid()) {

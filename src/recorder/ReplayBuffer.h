@@ -12,7 +12,8 @@ inline constexpr qint64 replayTimescale = 90000;
 class Replay {
 public:
     explicit Replay(QString path, qint64 maxHistoryBytes = 96 * 1024 * 1024,
-                    int historySeconds = 15, ClipQueue clipQueue = ClipQueue());
+                    int historySeconds = 15, ClipQueue clipQueue = ClipQueue(),
+                    bool mixAudioOnSave = false);
     bool ingest(QIODevice &input);
     void request(const QString &folder = {}, const QString &app = {});
     bool waitingForFragment() const { return requestTimer.isValid(); }
@@ -59,6 +60,7 @@ private:
     std::deque<Fragment> ring;
     const qint64 byteLimit;
     const qint64 historyTicks;
+    const bool mixAudioOnSave;
     std::deque<Save> saves;
     std::optional<qint64> previousBoundary, publishedBoundary;
     qint64 saveBytes = 0;
