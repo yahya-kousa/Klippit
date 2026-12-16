@@ -75,6 +75,10 @@ int main(int argc, char **argv)
     managed.setFlags(QCommandLineOption::HiddenFromHelp);
     cli.addOption(managed);
     cli.addOption({"benchmark", "Control replay via stdin for automated benchmarks."});
+    cli.addOption({"trace-capture", "Report FFmpeg input timestamps and CFR counters on stderr."});
+    cli.addOption({"benchmark-short-mic", "Request 10 ms DirectShow microphone packets during a replay benchmark."});
+    cli.addOption({"benchmark-mic-offset", "Test a 300 ms microphone timestamp offset during a replay benchmark."});
+    cli.addOption({"benchmark-legacy-mic", "Reproduce unaligned microphone timing for comparison."});
     cli.addOption({"benchmark-passthrough", "Preserve source video timestamps during a replay benchmark."});
     cli.process(app);
     const int history = cli.value("history").toInt();
@@ -82,6 +86,9 @@ int main(int argc, char **argv)
     const bool replay = cli.isSet("replay");
     if ((!replay && (cli.isSet("history") || cli.isSet("buffer-mib") || cli.isSet("save-hotkey") || cli.isSet(managed) || cli.isSet("benchmark"))) ||
         (cli.isSet("benchmark-passthrough") && !cli.isSet("benchmark")) ||
+        (cli.isSet("benchmark-legacy-mic") && cli.isSet("benchmark-mic-offset")) ||
+        ((cli.isSet("benchmark-short-mic") || cli.isSet("benchmark-mic-offset") || cli.isSet("benchmark-legacy-mic")) &&
+         (!cli.isSet("benchmark") || !cli.isSet("mic"))) ||
         history < 1 || history > 300 ||
         (cli.isSet("buffer-mib") && (configuredMiB < 1 || configuredMiB > 2048)))
         cli.showHelp(2);
@@ -148,9 +155,17 @@ int main(int argc, char **argv)
     }
     const QString audioDevice = cli.value("audio-device");
     QStringList inputs{"-nostdin", "-hide_banner", "-nostats", "-loglevel", desktop ? "info" : "error"};
+    if (cli.isSet("trace-capture")) {
+        inputs.last() = "repeat+info";
+        inputs << "-debug_ts" << "-progress" << "pipe:2";
+    }
     inputs += input;
+    const bool syncMic = replay && mic && !cli.isSet("benchmark-legacy-mic") &&
+                         !cli.isSet("benchmark-mic-offset");
     if (desktop || cli.isSet("audio-device")) {
         if (desktop) {
+            // Give both audio inputs a common clock for FFmpeg's start-time comparison.
+            if (syncMic) inputs << "-use_wallclock_as_timestamps" << "1";
             inputs << "-probesize" << "32" << "-ignore_length" << "1"
                    << "-f" << "wav" << "-i" << "pipe:0";
         } else {
@@ -158,8 +173,11 @@ int main(int argc, char **argv)
             inputs << "-f" << "dshow" << "-i" << "audio=" + audioDevice;
         }
         if (mic) {
-            // Request smaller mic batches so the live mix receives audio regularly.
-            inputs << "-f" << "dshow" << "-audio_buffer_size" << "50"
+            // Diagnostic only: simulate a later mic start without changing packet size.
+            if (cli.isSet("benchmark-mic-offset")) inputs << "-itsoffset" << "0.300";
+            if (syncMic) inputs << "-use_wallclock_as_timestamps" << "1" << "-isync" << "1";
+            inputs << "-f" << "dshow" << "-audio_buffer_size"
+                   << (cli.isSet("benchmark-short-mic") ? "10" : "50")
                    << "-i" << "audio=" + cli.value("mic");
         }
         inputs << "-map" << "0:v:0";
@@ -173,7 +191,12 @@ int main(int argc, char **argv)
         } else {
             inputs << "-map" << "1:a:0";
             if (mic) inputs << "-map" << "2:a:0";
-            if (micGainDb) inputs << "-filter:a:1" << micGainFilter;
+            if (syncMic) {
+                // Keep the initial offset but pace subsequent audio by sample count.
+                const QString clock = QStringLiteral("asetpts=STARTPTS+N/SR/TB");
+                inputs << "-filter:a:0" << clock << "-filter:a:1"
+                       << (micGainDb ? clock + "," + micGainFilter : clock);
+            } else if (micGainDb) inputs << "-filter:a:1" << micGainFilter;
         }
         args << "-c:a" << "aac" << "-ar" << "48000" << "-ac" << "2" << "-b:a" << "192k";
     } else {
